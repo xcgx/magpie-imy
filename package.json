@@ -30,6 +30,14 @@
     "openai-compatible"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xcgx/magpie-imy.git"
+  },
+  "homepage": "https://github.com/xcgx/magpie-imy#readme",
+  "bugs": {
+    "url": "https://github.com/xcgx/magpie-imy/issues"
+  },
   "magpie": {
     "name": "IMYAI (imyaigc)",
     "summary": {

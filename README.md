@@ -18,7 +18,10 @@
 - `auth.usage`：账号卡显示 IMYAI 会员等级与普通积分余额。
 
 ```bash
-# 发布到 npm 后（包名 magpie-imyaigc）：
+# 直接从 GitHub 安装（推荐）：
+magpie plugin add github:xcgx/magpie-imy
+
+# 或发布到 npm 后（包名 magpie-imyaigc）：
 magpie plugin add magpie-imyaigc
 
 # 或从本地文件夹就地加载：
@@ -54,8 +57,8 @@ magpie plugin options imyaigc '{"socksProxyUrl":"socks5://user:password@host:108
 | **会话隔离** | ✅ 实测 | 使用网页端自己的 `isTemp:1` 临时会话组；不出现在普通最近对话列表；请求结束/过期/优雅退出时 `group/delete` 删除 |
 | **用量统计 `/v1/usage`** | ✅ 实测 | 本地 JSONL 账本：每次请求 prompt/completion/total/reasoning/cached tokens、扣积分、耗时、上游模型；按模型聚合 |
 | **余额 `/v1/balance`** | ✅ 实测 | 从 `/auth/get-info` 取 `userBalance`，只输出积分桶和会员等级，不返回邮箱/用户名等隐私 |
-| 工具调用（OpenAI `tools`） | ⏳ 未实现 | 网页 `chat-process` 明文只接受 prompt/options 等字段，没有标准 `tools` 透传证据；需代理层做 prompt 级 function calling 模拟，见 §7 |
-| 自动压缩（超长历史） | ⏳ 未实现（原生有上限） | 上游按模型 `max_tokens` / `max_rounds` 管上下文；跨窗口的滚动摘要压缩需代理额外调用一次模型，见 §7 |
+| **工具调用（OpenAI `tools`）** | ✅ 已实现并真实调用 | 代理层模拟 function calling：`tools`/`tool_choice`（auto/none/required/指定工具）注入协议，解析 `tool_calls`，支持一次多个调用及 `role:"tool"` 结果回灌；非流式两轮与流式 `finish_reason:"tool_calls"` 均实测通过。详见 §7 |
+| **自动压缩（超长历史）** | ✅ 已实现并真实调用 | `IMYAI_AUTO_COMPACT_TOKENS` 阈值触发：独立临时组生成旧轮次滚动摘要 → 新开临时组注入“摘要+最近 N 轮” → 删除旧组；摘要消耗记入账本，实测压缩后仍能答出早期暗号。详见 §7 |
 
 ## 2. 快速开始
 
@@ -176,7 +179,7 @@ event: completed data: {"type":"completed","text":"完整答案","reasoningConte
 - **网页不可见/清理**：单次请求或 TTL 内无新轮次的临时组会被 `POST /api/group/delete {"groupId":id}` 删除；服务 SIGINT/SIGTERM 时也会逐个删除并清空状态。`data/conversations.json` 只存消息 SHA-256 指纹、groupId、parentMessageId，不存明文。
 - 注意边界：临时组“不在普通列表显示”且会被删除，但在删除前上游服务端当然仍处理/保存过这些消息；代理不能保证对方不留服务端日志。要完全离线不可见只能不发送。使用 `IMYAI_CONTEXT_MODE=stateless` 可每个请求立刻建组并删除，不在本地留任何会话链。
 
-## 7. 难度评估与后续
+## 7. 实现状态与注意事项
 
 | 需求 | 难度 | 结论 |
 |---|---|---|
@@ -185,8 +188,8 @@ event: completed data: {"type":"completed","text":"完整答案","reasoningConte
 | 思考程度 | 低-中 | 协议就是一个字段；难点是各模型档位不同，已做校验与映射。部分模型的思考内容上游不回传（如 GPT-6-Luna 实测无 `reasoning_content`），但 `deepseek-v4-1-flash` / Claude 等流式推理可见 |
 | 原生上下文 | 中 | 已做；关键不是存历史文本，而是维护 `parentMessageId` 链。客户端改写历史时需回退为新会话 |
 | 传图/传文件 | 中 | 已做；上传接口是明文 multipart（不是 HPKE），回传 URL/hash 放进 `options.file`；注意大文件、外链下载 SSRF/超时、文档解析按页计费（lite 对 txt 免费，expert/prime 可能扣积分） |
-| 自动压缩 | 中 | 上游原生有 `max_tokens/max_rounds` 上限但无公开“压缩”开关。代理层可做：估算 token 超阈值 → 另发一次摘要请求把旧轮次压成滚动摘要 → 新开临时组注入“摘要+最近 N 轮”，并保留 usage 记录；缺点是额外耗时/积分，摘要会丢细节。尚未实现 |
-| 工具调用 | 高/不确定 | 网页明文协议没有 OpenAI `tools/tool_choice` 字段，不能假定原生透传。可做 **prompt 级模拟**：把 tools 注入系统提示要求输出受限 JSON → 流式解析成 `tool_calls` + `finish_reason:"tool_calls"` → 下一轮把 `role:"tool"` 结果回灌；可靠性取决于模型，且 Agent/工作流内部工具事件是另一套平台协议（`workflow-*` SSE），不能直接等价为 OpenAI function calling。尚未实现 |
+| 自动压缩 | 中 | **已实现并真实调用**（`src/server.mjs`）：`IMYAI_AUTO_COMPACT_TOKENS`（默认 64000，设 0 关闭）与 `IMYAI_COMPACT_KEEP_MESSAGES`（默认 4）控制；优先用上轮真实 `prompt_tokens`，新对话用字符估算。旧轮次交给独立临时组生成受限摘要（默认同模型，可用 `IMYAI_SUMMARY_MODEL` 指定便宜模型），新会话只含摘要+最近原文，旧组删除；响应头 `X-Imyai-Compacted: 1`，账本分别记 `kind:"compaction"` 和主调用的 `compacted:true`。注意每次压缩会多花一次模型调用/积分，摘要可能丢细节；工具调用轮次为保持参数完整不做压缩 |
+| 工具调用 | 中-高 | **已实现并真实调用（代理层 prompt 级模拟，非上游原生）**（`src/tools.mjs`）：支持现代 `tools`（及旧 `functions/function_call`）、`tool_choice: auto/none/required/指定工具`、规范校验与 400 报错；提示词要求模型只输出 `{"tool_calls":[{"name","arguments"}]}`，解析支持裸 JSON、代码围栏、`<tool_call>` 包装、单/多调用；非流式返回标准 `message.tool_calls`，流式缓冲正文后输出 `delta.tool_calls` + `finish_reason:"tool_calls"`，推理仍可实时流式；下一轮把 assistant `tool_calls` 与 `role:"tool"` 结果渲染回上下文，且该轮强制 stateless 新临时组避免污染原生链。可靠性取决于模型是否遵守 JSON 协议；上游 Agent/工作流 `workflow-*` 内部工具是另一套协议，不等价于 OpenAI function calling |
 
 参考的同类项目思路（网页会话凭据复用 + 协议翻译成 OpenAI 兼容层）：`gpt2api`、`claude2api`、`ChatGPT-to-API`、`gemini-webapi` 等。本项目按同样分层：`auth 持久化 → 请求签名/加密 → SSE 事件 → OpenAI 流式/非流式 → 账号隔离与配额账本`。
 

@@ -62,6 +62,19 @@ try {
   const h3 = await (await loader.fetch(`${root}/v1/health`)).json();
   assert.equal(h3.context_mode, 'stateless');
   assert.equal(h3.include_reasoning, true);
+
+  // Transient CDN failures (Cloudflare 522 etc.) are retried; permanent errors are not.
+  let calls = 0;
+  const ok = await _internal.withRetry(async () => {
+    calls += 1;
+    if (calls < 3) throw Object.assign(new Error('HTTP 522'), { status: 522 });
+    return 'recovered';
+  }, { attempts: 3, baseMs: 5 });
+  assert.equal(ok, 'recovered');
+  assert.equal(calls, 3);
+  let authCalls = 0;
+  await assert.rejects(() => _internal.withRetry(async () => { authCalls += 1; throw Object.assign(new Error('bad jwt'), { status: 401 }); }, { attempts: 3, baseMs: 5 }));
+  assert.equal(authCalls, 1); // 401 is not retried
   console.log('plugin test: all checks passed');
 } finally {
   _internal.stopBackends();
