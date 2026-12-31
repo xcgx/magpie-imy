@@ -10,6 +10,7 @@ import { UsageLedger } from './usage.mjs';
 import { ConversationStore, fingerprintMessage, fingerprintAssistant } from './conversations.mjs';
 import { normalizeToolRequest, hasToolHistory, buildToolPrompt, parseToolOutput } from './tools.mjs';
 import { makeFetch, describeProxy } from './transport.mjs';
+import { responsesToChat, chatToResponse, streamChatAsResponses } from './responses.mjs';
 
 try { process.loadEnvFile(fileURLToPath(new URL('../.env', import.meta.url))); } catch (e) { if (e?.code !== 'ENOENT') console.warn('[env]', e.message); }
 
@@ -607,13 +608,46 @@ async function handleChat(req, res) {
 
 // ------------------------------------------------------------------ other routes
 
+async function handleResponses(req, res) {
+  const body = await readJsonBody(req);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ImyaiError('request body must be a JSON object', { status: 400, code: 'BAD_REQUEST' });
+  let chat;
+  try { chat = responsesToChat(body); } catch (e) { throw new ImyaiError(e.message, { status: 400, code: 'BAD_REQUEST' }); }
+  if (!chat.messages.length) throw new ImyaiError('"input" contains no usable messages', { status: 400, code: 'BAD_REQUEST' });
+  const ac = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) ac.abort(); });
+  // Reuse the full chat pipeline (tools, reasoning, vision, files, context, compaction, balance).
+  const headers = { 'Content-Type': 'application/json' };
+  if (req.headers.authorization) headers.Authorization = req.headers.authorization;
+  let upstream;
+  try {
+    upstream = await fetch(`http://127.0.0.1:${PORT}/v1/chat/completions`, { method: 'POST', headers, body: JSON.stringify(chat), signal: ac.signal });
+  } catch (e) { throw new ImyaiError(`chat pipeline unreachable: ${e.message}`, { code: 'UPSTREAM_PIPELINE' }); }
+  if (!upstream.ok) {
+    const text = await upstream.text();
+    let j = null; try { j = JSON.parse(text); } catch { /* plain */ }
+    sendJson(res, upstream.status, j || { error: { message: text || `HTTP ${upstream.status}`, type: 'upstream_error', code: String(upstream.status) } });
+    return;
+  }
+  if (chat.stream) {
+    cors(res);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', 'X-Imyai-Responses-Translator': '1' });
+    await streamChatAsResponses(upstream.body, res, body);
+    res.end();
+    return;
+  }
+  const chatJson = await upstream.json();
+  sendJson(res, 200, chatToResponse(chatJson, body));
+}
+
 async function handleModels(req, res) {
   const models = await client.listModels({ refresh: true });
   sendJson(res, 200, {
     object: 'list',
     data: models.map((m) => ({
-      id: String(m.id), object: 'model', created: Math.floor(new Date(m.createdAt || 0).getTime() / 1000) || 0, owned_by: 'imyaigc',
-      display_name: String(m.modelName || '').replace(/[⭐🧠🔥✨📁]+/gu, '').trim(),
+      id: (cleanDisplayName(m.modelName) || String(m.model || m.id)).replace(/\s+/g, '-'), object: 'model', created: Math.floor(new Date(m.createdAt || 0).getTime() / 1000) || 0, owned_by: 'imyaigc',
+      display_name: cleanDisplayName(m.modelName),
+      numeric_id: String(m.id),
       upstream_model: m.model || null,
       deduct: m.deduct ?? null, deduct_type: m.deductType ?? null,
       reasoning_levels: ImyaiClient.reasoningLevelsOf(m).map((l) => ({ id: l.id, label: l.label, extra_deduct: l.extraDeduct || 0 })),
@@ -635,7 +669,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); res.end(); return; }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health' || url.pathname === '/v1/health')) {
-      sendJson(res, 200, { ok: true, service: 'imyaigc-openai-proxy', default_model: DEFAULT_MODEL, context_mode: CONTEXT_NATIVE ? 'native' : 'stateless', include_reasoning: INCLUDE_REASONING, auto_compact_tokens: AUTO_COMPACT_TOKENS, proxy_configured: !!PROXY_URL, auto_captcha: !!client.autoCaptcha, features: ['chat', 'stream', 'reasoning_effort', 'models', 'images', 'files', 'native_context', 'tool_calls_emulated', 'auto_compaction', 'usage', 'balance', 'captcha_solver', 'signin'] });
+      sendJson(res, 200, { ok: true, service: 'imyaigc-openai-proxy', default_model: DEFAULT_MODEL, context_mode: CONTEXT_NATIVE ? 'native' : 'stateless', include_reasoning: INCLUDE_REASONING, auto_compact_tokens: AUTO_COMPACT_TOKENS, proxy_configured: !!PROXY_URL, auto_captcha: !!client.autoCaptcha, features: ['chat', 'stream', 'responses_api', 'reasoning_effort', 'models', 'images', 'files', 'native_context', 'tool_calls_emulated', 'auto_compaction', 'usage', 'balance', 'captcha_solver', 'signin'] });
       return;
     }
     const openPath = url.pathname === '/v1/models' || url.pathname === '/models' || url.pathname === '/v1/balance' || url.pathname === '/v1/usage';
@@ -650,6 +684,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'POST' && url.pathname === '/v1/chat/completions') { await handleChat(req, res); return; }
+    if (req.method === 'POST' && url.pathname === '/v1/responses') { await handleResponses(req, res); return; }
     oaiError(res, 404, `unknown route ${req.method} ${url.pathname}`, 'not_found_error', 'not_found');
     void openPath;
   } catch (err) {
