@@ -45,6 +45,9 @@ async function withRetry(fn, { attempts = 3, baseMs = 600 } = {}) {
 function modelCacheFile(opts) { return path.join(opts.dataDir || path.join(PLUGIN_DIR, 'data'), 'models.cache.json'); }
 function readModelCache(opts) { try { const j = JSON.parse(fs.readFileSync(modelCacheFile(opts), 'utf8')); return Array.isArray(j.models) ? j.models : []; } catch { return []; } }
 function writeModelCache(opts, models) { try { fs.mkdirSync(path.dirname(modelCacheFile(opts)), { recursive: true }); fs.writeFileSync(modelCacheFile(opts), JSON.stringify({ savedAt: new Date().toISOString(), models })); } catch { /* cache is best effort */ } }
+function balanceCacheFile(opts) { return path.join(opts.dataDir || path.join(PLUGIN_DIR, 'data'), 'balance.cache.json'); }
+function readBalanceCache(opts) { try { const j = JSON.parse(fs.readFileSync(balanceCacheFile(opts), 'utf8')); return j && Array.isArray(j.windows) ? j : null; } catch { return null; } }
+function writeBalanceCache(opts, data) { try { fs.mkdirSync(path.dirname(balanceCacheFile(opts)), { recursive: true }); fs.writeFileSync(balanceCacheFile(opts), JSON.stringify({ savedAt: new Date().toISOString(), ...data })); } catch { /* cache is best effort */ } }
 
 async function startBackend(auth, opts = {}) {
   const token = String(auth?.key || '').replace(/^Bearer\s+/i, '').trim();
@@ -179,9 +182,12 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
       async usage(getAuth) {
         const auth = await getAuth();
         if (auth?.type !== 'api' || !auth.key) return { windows: [] };
-        const c = new ImyaiClient({ token: auth.key, proxyUrl: currentOpts().socksProxyUrl });
+        const opts = currentOpts();
+        // Magpie gives a usage hook only a short deadline. Bound each upstream attempt and keep
+        // one retry, so the hook always answers before the host's context deadline.
+        const c = new ImyaiClient({ token: auth.key, proxyUrl: opts.socksProxyUrl, timeoutMs: 3500 });
         try {
-          const b = await withRetry(() => c.getBalance(), { attempts: 3, baseMs: 700 });
+          const b = await withRetry(() => c.getBalance(), { attempts: 2, baseMs: 250 });
           const names = b.membership.packages.map((p) => p.name).filter(Boolean);
           const buckets = [
             ['普通积分', b.sums.basic],
@@ -195,17 +201,27 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
           const windows = buckets
             .filter(([, v]) => Number.isFinite(Number(v)))
             .map(([name, v]) => ({ name, balance: Number(v), unit: '积分' }));
-          return {
+          const result = {
             kind: 'balance',
             plan: names.length ? names.join(' + ') : (b.membership.is_active ? 'IMYAI member' : 'IMYAI free'),
             windows,
           };
+          writeBalanceCache(opts, result);
+          return result;
         } catch (e) {
+          const cached = readBalanceCache(opts);
+          if (cached) {
+            return {
+              ...cached,
+              plan: `${cached.plan || 'IMYAI'}（缓存于 ${cached.savedAt || '上次成功读取'}）`,
+              windows: cached.windows,
+            };
+          }
           const status = Number(e?.status || e?.code || 0);
           const transient = status === 429 || status >= 500 || /522|network|timed? ?out|ECONN|ETIMEDOUT/i.test(String(e?.message || ''));
           return {
             error: transient
-              ? `IMYAI 上游暂时不可用（${status || 'network'}，Cloudflare 522 表示源站响应超时）；已自动重试 3 次，请稍后刷新额度。`
+              ? `IMYAI 上游暂时不可用（${status || 'network'}，源站响应超时）；额度请求已限时重试，请稍后刷新，成功读取后会自动缓存。`
               : `IMYAI balance: ${e.message}`,
             windows: [],
           };
@@ -252,15 +268,15 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
         };
         const markFallback = (list, why) => { list[Symbol.for('magpie.fellBack')] = true; list[Symbol.for('magpie.fellBackWhy')] = why; return list; };
         try {
-          const c = new ImyaiClient({ token: auth.key, proxyUrl: opts.socksProxyUrl });
-          const list = await withRetry(() => c.listModels({ refresh: true }), { attempts: 3, baseMs: 700 });
+          const c = new ImyaiClient({ token: auth.key, proxyUrl: opts.socksProxyUrl, timeoutMs: 6500 });
+          const list = await withRetry(() => c.listModels({ refresh: true }), { attempts: 2, baseMs: 300 });
           if (list.length) writeModelCache(opts, list);
           const out = build(list);
           if (Object.keys(out).length) return out;
           return markFallback({ ...provider.models }, 'IMYAI returned an empty model catalog');
         } catch (e) {
           console.error('[imyaigc] model list failed after retries:', e.message);
-          const why = `IMYAI /models/list unavailable after 3 attempts: ${e.message}`;
+          const why = `IMYAI /models/list unavailable after 2 time-bounded attempts: ${e.message}`;
           const cached = build(readModelCache(opts));
           if (Object.keys(cached).length) return markFallback(cached, `${why} — showing last successfully cached catalog`);
           return markFallback({ ...provider.models }, `${why} — showing built-in minimal fallback (only model 265)`);
