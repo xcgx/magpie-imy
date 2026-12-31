@@ -130,18 +130,27 @@ export class ImyaiClient {
     // Accept raw numeric ids ("265"), Magpie's order-preserving key ("m265"), or upstream slug/display name.
     if (/^\d+$/.test(wanted)) return Number(wanted);
     if (/^m\d+$/.test(wanted)) return Number(wanted.slice(1));
+    const displayKey = (s) => String(s || '').normalize('NFKC').replace(/[\u200b-\u200d\ufeff]/g, '')
+      .replace(/[⭐🧠🔥✨📁▶️😎😊🔮🔬]/gu, '').replace(/\s+/g, ' ').trim()
+      .replace(/[\/\\?#%&]+/g, '-').replace(/\s+/g, '-').toLowerCase();
+    const find = (models) => {
+      const byDisplay = models.find((m) => displayKey(m.modelName) === displayKey(wanted))
+        || models.find((m) => `${displayKey(m.modelName)}-${m.id}` === displayKey(wanted));
+      if (byDisplay) return byDisplay;
+      const lowered = wanted.toLowerCase().replace(/[⭐🧠🔥✨📁]+/gu, '').trim();
+      return models.find((m) => m.model === wanted || m.modelName === wanted)
+        || models.find((m) => m.model === lowered || String(m.modelName || '').replace(/[^a-zA-Z0-9.-]+/g, '').toLowerCase() === lowered.replace(/[^a-z0-9.-]+/g, '').toLowerCase())
+        || models.find((m) => String(m.id) === wanted);
+    };
     let models;
     try { models = await this.listModels(); } catch { models = []; }
-    const displayKey = (s) => String(s || '').replace(/[⭐🧠🔥✨📁▶️😎😊🔮🔬]/gu, '').replace(/\s+/g, ' ').trim().replace(/[\/\\?#%&]+/g, '-').replace(/\s+/g, '-').toLowerCase();
-    const byDisplay = models.find((m) => displayKey(m.modelName) === displayKey(wanted))
-      || models.find((m) => `${displayKey(m.modelName)}-${m.id}` === displayKey(wanted));
-    if (byDisplay) return Number(byDisplay.id);
-    const lowered = wanted.toLowerCase().replace(/[⭐🧠🔥✨📁]+/gu, '').trim();
-    const hit = models.find((m) => m.model === wanted || m.modelName === wanted)
-      || models.find((m) => m.model === lowered || String(m.modelName || '').replace(/[^a-zA-Z0-9.-]+/g, '').toLowerCase() === lowered.replace(/[^a-z0-9.-]+/g, '').toLowerCase())
-      || models.find((m) => String(m.id) === wanted);
+    let hit = find(models);
+    if (!hit) {
+      // Long-running embedded adapter: catalog may have gained/renamed a model since last fetch.
+      try { models = await this.listModels({ refresh: true }); hit = find(models); } catch { /* keep miss */ }
+    }
     if (hit) return Number(hit.id);
-    throw new ImyaiError(`unknown IMYAI model "${wanted}". Use a numeric model id from GET /v1/models.`, { code: 'UNKNOWN_MODEL' });
+    throw new ImyaiError(`unknown IMYAI model "${wanted}". Refresh the provider model list in Magpie, or use a numeric model id from GET /v1/models.`, { code: 'UNKNOWN_MODEL' });
   }
 
   async getModelDetail(modelId) {
