@@ -1,0 +1,48 @@
+{
+  "name": "magpie-imyaigc",
+  "version": "0.2.0",
+  "description": "Magpie plugin: IMYAI web chat as an OpenAI-compatible provider (streaming, reasoning, vision, files, tools, native context, auto compaction).",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.12"
+  },
+  "files": [
+    "index.mjs",
+    "src/",
+    "test/",
+    "README.md",
+    ".env.example"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "imyaigc",
+    "openai-compatible"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "IMYAI (imyaigc)",
+    "summary": {
+      "en": "Use IMYAI web chat models through your own logged-in account: streaming, reasoning effort, vision, documents, tools and native context.",
+      "zh": "把 IMYAI 网页对话接入 Magpie：流式、思考程度、传图传文件、工具调用、原生上下文，支持请求后自动删除会话。"
+    },
+    "maxConcurrency": 3
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "models": "node src/cli.mjs models",
+    "chat": "node src/cli.mjs chat",
+    "test": "node test/selftest.mjs && node test/plugin.test.mjs",
+    "test:plugin": "node test/plugin.test.mjs"
+  }
+}

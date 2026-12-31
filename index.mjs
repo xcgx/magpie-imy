@@ -1,0 +1,213 @@
+// Magpie / OpenCode v1 provider plugin for IMYAI (super.imyaigc.com).
+// Magpie loads this file as the package `main`. It signs in with the IMYAI web JWT and runs the
+// reverse-engineered adapter (src/server.mjs, OpenAI-compatible) as a private loopback child
+// process, one per account configuration, so Magpie agents can use IMYAI models directly.
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ImyaiClient } from './src/imyaigc.mjs';
+
+export const PROVIDER = 'imyaigc';
+const SERVER_PATH = fileURLToPath(new URL('./src/server.mjs', import.meta.url));
+const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+const backends = new Map();
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+  });
+}
+
+const cleanName = (s) => String(s || '').replace(/[⭐🧠🔥✨📁▶️😎😊🔮🔬]/gu, '').replace(/\s+/g, ' ').trim();
+
+async function startBackend(auth, opts = {}) {
+  const token = String(auth?.key || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) throw new Error('IMYAI JWT is empty');
+  const autoDelete = opts.autoDeleteConversation !== false;
+  const includeReasoning = opts.includeReasoning !== false;
+  const key = crypto.createHash('sha256').update(JSON.stringify([token, autoDelete, includeReasoning, opts.socksProxyUrl || ''])).digest('hex').slice(0, 16);
+  if (backends.has(key)) return backends.get(key);
+  const port = await freePort();
+  const localKey = crypto.randomBytes(24).toString('hex');
+  const dataDir = opts.dataDir || path.join(PLUGIN_DIR, 'data');
+  const env = {
+    ...process.env,
+    PORT: String(port), HOST: '127.0.0.1', IMYAI_API_KEY: localKey, IMYAI_TOKEN: token,
+    // checked option: delete the upstream conversation right after each completed request (stateless).
+    // unchecked: keep native multi-turn context in hidden temp groups, cleaned by TTL/shutdown.
+    IMYAI_CONTEXT_MODE: autoDelete ? 'stateless' : 'native',
+    IMYAI_INCLUDE_REASONING: includeReasoning ? '1' : '0',
+    IMYAI_USAGE_LOG: path.join(dataDir, 'usage.jsonl'),
+    IMYAI_CONVERSATION_STORE: path.join(dataDir, 'conversations.json'),
+  };
+  // Explicit upstream proxy (SOCKS5 with username/password is passed through to the child).
+  if (opts.socksProxyUrl) env.IMYAI_SOCKS_PROXY = opts.socksProxyUrl;
+  const child = spawn(process.execPath, [SERVER_PATH], { cwd: PLUGIN_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-4000); });
+  child.stdout.on('data', () => {});
+  const backend = { child, port, base: `http://127.0.0.1:${port}`, localKey, key };
+  backends.set(key, backend);
+  child.once('exit', (code) => {
+    backends.delete(key);
+    if (code && code !== 0) console.error(`[imyaigc] adapter child exited (${code}): ${stderr.slice(-500)}`);
+  });
+  const deadline = Date.now() + 12000;
+  for (;;) {
+    if (child.exitCode !== null) { backends.delete(key); throw new Error(`IMYAI adapter failed to start: ${stderr.slice(-400)}`); }
+    try {
+      const r = await fetch(`${backend.base}/health`);
+      if (r.ok) break;
+    } catch { /* not listening yet */ }
+    if (Date.now() > deadline) { try { child.kill(); } catch { /* ignore */ } backends.delete(key); throw new Error(`IMYAI adapter start timed out: ${stderr.slice(-400)}`); }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return backend;
+}
+
+function stopBackends() { for (const b of backends.values()) { try { b.child.kill('SIGTERM'); } catch { /* ignore */ } } backends.clear(); }
+process.once('exit', stopBackends);
+
+/**
+ * OpenCode v1 plugin function. Magpie calls it with `{ client, directory, magpie, ... }`.
+ * The second argument is the optional entry `options` from plugins.json.
+ */
+const ImyaiAuthPlugin = async (input = {}, options = {}) => {
+  const readOption = (name, fallback = false) => {
+    try { if (typeof input?.magpie?.option === 'function') return input.magpie.option(PROVIDER, name); } catch { /* older host */ }
+    if (options && name in options) return options[name];
+    return fallback;
+  };
+  const currentOpts = () => ({
+    autoDeleteConversation: readOption('autoDeleteConversation', true) !== false,
+    includeReasoning: readOption('includeReasoning', true) !== false,
+    showDisabledModels: readOption('showDisabledModels', false) === true,
+    dataDir: options?.dataDir || (input?.directory ? path.join(input.directory, 'imyaigc-data') : undefined),
+    socksProxyUrl: options?.socksProxyUrl || process.env.IMYAI_SOCKS_PROXY || '',
+  });
+
+  return {
+    config: async (cfg) => {
+      cfg.provider ??= {};
+      cfg.provider[PROVIDER] ??= {
+        name: 'IMYAI',
+        npm: '@ai-sdk/openai-compatible', // Magpie gateway -> OpenAI chat completions -> our adapter
+        api: 'http://127.0.0.1:1/v1',       // replaced per account by loader.baseURL
+        models: {
+          '265': { name: 'DeepSeek-V4.1-Flash-1214', limit: { context: 1048576, output: 393216 }, reasoning: true, tool_call: true, modalities: { input: ['text', 'image', 'file'], output: ['text'] } },
+        },
+      };
+    },
+
+    auth: {
+      provider: PROVIDER,
+      // Magpie draws these as Off/On switches in the provider editor (Plugin options).
+      options: [
+        {
+          key: 'autoDeleteConversation',
+          label: 'Auto-delete conversation',
+          labels: { zh: '自动删除对话' },
+          description: 'Delete the upstream IMYAI conversation immediately after every completed request. Off keeps native multi-turn context in hidden temp groups.',
+          descriptions: { zh: '每次请求完成后立即删除上游 IMYAI 会话（隐私优先，不保留多轮上下文）。关闭则使用隐藏临时会话保留原生多轮上下文，并按 TTL/退出时清理。' },
+          default: true,
+          placement: 'top',
+        },
+        {
+          key: 'includeReasoning',
+          label: 'Include reasoning content',
+          labels: { zh: '包含思考内容' },
+          description: 'Return streamed model reasoning as reasoning_content (DeepSeek/OpenRouter style). Turn off to hide thinking from agents and save client-side tokens.',
+          descriptions: { zh: '把上游 deltaReasoning 作为 reasoning_content 返回。关闭后不向 Agent 暴露思考过程。' },
+          default: true,
+          placement: 'top',
+        },
+        {
+          key: 'showDisabledModels',
+          label: 'Show unavailable models',
+          labels: { zh: '显示维护中模型' },
+          description: 'Also list IMYAI models whose upstream status is not enabled. They may fail or be under maintenance.',
+          descriptions: { zh: '同时列出上游标记为停用/维护中的模型；这些模型调用可能失败。' },
+        },
+      ],
+      methods: [
+        { type: 'api', label: 'IMYAI web JWT', placeholder: 'eyJhbGciOiJIUzI1NiIs…（localStorage SECRET_TOKEN.data）' },
+      ],
+      async loader(getAuth) {
+        const auth = await getAuth();
+        if (auth?.type !== 'api' || !auth.key) return {};
+        const opts = currentOpts();
+        const first = await startBackend(auth, opts);
+        return {
+          baseURL: `${first.base}/v1`,
+          apiKey: first.localKey,
+          headers: {},
+          // Re-resolve the checked option on each request, so toggling it takes effect without login.
+          async fetch(url, init) {
+            const cur = await startBackend(auth, currentOpts());
+            const target = String(url).startsWith(first.base) ? String(url).replace(first.base, cur.base) : String(url);
+            return fetch(target, init);
+          },
+        };
+      },
+      // Show the IMYAI point balance in the account usage card.
+      async usage(getAuth) {
+        const auth = await getAuth();
+        if (auth?.type !== 'api' || !auth.key) return { windows: [] };
+        try {
+          const c = new ImyaiClient({ token: auth.key, proxyUrl: currentOpts().socksProxyUrl });
+          const b = await c.getBalance();
+          const names = b.membership.packages.map((p) => p.name).filter(Boolean);
+          const remaining = `普通 ${b.sums.basic ?? '?'} · 高级 ${b.sums.advanced ?? '?'} · 绘画 ${b.sums.drawing ?? '?'} · Agent ${b.sums.agent ?? '?'} · 超级 ${b.sums.super ?? '?'}`;
+          return {
+            plan: names.length ? names.join(' + ') : (b.membership.is_active ? 'IMYAI member' : 'IMYAI free'),
+            windows: [{ name: 'IMYAI 积分余额', text: remaining }],
+          };
+        } catch (e) { return { error: `IMYAI balance: ${e.message}`, windows: [] }; }
+      },
+    },
+
+    provider: {
+      id: PROVIDER,
+      async models(provider, { auth } = {}) {
+        if (auth?.type !== 'api' || !auth.key) return provider.models;
+        try {
+          const c = new ImyaiClient({ token: auth.key, proxyUrl: currentOpts().socksProxyUrl });
+          const list = await c.listModels({ refresh: true });
+          const out = {};
+          for (const m of list) {
+            if (m.status !== undefined && Number(m.status) !== 1 && !currentOpts().showDisabledModels) continue;
+            const levels = ImyaiClient.reasoningLevelsOf(m);
+            const uploads = Array.isArray(m.uploadCategories) ? m.uploadCategories : [];
+            const input = ['text'];
+            if (uploads.includes('image')) input.push('image');
+            if (uploads.includes('document') || uploads.includes('code')) input.push('file');
+            const model = {
+              id: String(m.id),
+              name: cleanName(m.modelName) || String(m.model || m.id),
+              limit: { context: Number(m.maxTokens) || 128000, output: Number(m.maxResponseTokens) || 8192 },
+              reasoning: levels.length > 0,
+              tool_call: true,
+              attachment: uploads.length > 0,
+              capabilities: { reasoning: levels.length > 0, toolcall: true, attachment: uploads.length > 0, input: { text: true, image: uploads.includes('image'), file: uploads.includes('document') || uploads.includes('code') }, output: { text: true } },
+              modalities: { input, output: ['text'] },
+              tag: `IMYAI #${m.id}`,
+            };
+            if (levels.length) model.variants = Object.fromEntries(levels.map((l) => [String(l.id).toLowerCase(), {}]));
+            out[String(m.id)] = model;
+          }
+          return Object.keys(out).length ? out : provider.models;
+        } catch (e) {
+          console.error('[imyaigc] model list failed:', e.message);
+          return provider.models;
+        }
+      },
+    },
+  };
+};
+
+export const _internal = { startBackend, stopBackends, cleanName, freePort };
+export default { id: 'imyaigc', server: ImyaiAuthPlugin };
