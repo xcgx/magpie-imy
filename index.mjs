@@ -183,10 +183,22 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
         try {
           const b = await withRetry(() => c.getBalance(), { attempts: 3, baseMs: 700 });
           const names = b.membership.packages.map((p) => p.name).filter(Boolean);
-          const remaining = `普通 ${b.sums.basic ?? '?'} · 高级 ${b.sums.advanced ?? '?'} · 绘画 ${b.sums.drawing ?? '?'} · Agent ${b.sums.agent ?? '?'} · 超级 ${b.sums.super ?? '?'}`;
+          const buckets = [
+            ['普通积分', b.sums.basic],
+            ['高级积分', b.sums.advanced],
+            ['绘画积分', b.sums.drawing],
+            ['Agent 积分', b.sums.agent],
+            ['超级积分', b.sums.super],
+            ['扩展积分', b.sums.extension_package],
+          ];
+          // Magpie prepaid-wallet windows: numeric balance + unit, no invented used/limit percentage.
+          const windows = buckets
+            .filter(([, v]) => Number.isFinite(Number(v)))
+            .map(([name, v]) => ({ name, balance: Number(v), unit: '积分' }));
           return {
+            kind: 'balance',
             plan: names.length ? names.join(' + ') : (b.membership.is_active ? 'IMYAI member' : 'IMYAI free'),
-            windows: [{ name: 'IMYAI 积分余额', text: remaining }],
+            windows,
           };
         } catch (e) {
           const status = Number(e?.status || e?.code || 0);
@@ -212,6 +224,13 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
             if (m.status !== undefined && Number(m.status) !== 1 && !opts.showDisabledModels) continue;
             const levels = ImyaiClient.reasoningLevelsOf(m);
             const uploads = Array.isArray(m.uploadCategories) ? m.uploadCategories : [];
+            // Some models (notably DeepSeek-V4.1-Flash, id 265) always reason and stream
+            // reasoning_content, yet expose no adjustable reasoningLevels in the web catalog.
+            // Mark them as reasoning so Magpie/agents show the thinking capability instead of
+            // treating them as plain models. Only truly configurable models get effort variants.
+            const displayName = `${m.modelName || ''} ${m.model || ''}`;
+            const reasonsByDefault = /deepseek|thinking|reasoner|\bqwq\b|推理/i.test(displayName);
+            const reasons = levels.length > 0 || reasonsByDefault;
             const input = ['text'];
             if (uploads.includes('image')) input.push('image');
             if (uploads.includes('document') || uploads.includes('code')) input.push('file');
@@ -219,10 +238,10 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
               id: String(m.id),
               name: cleanName(m.modelName) || String(m.model || m.id),
               limit: { context: Number(m.maxTokens) || 128000, output: Number(m.maxResponseTokens) || 8192 },
-              reasoning: levels.length > 0,
+              reasoning: reasons,
               tool_call: true,
               attachment: uploads.length > 0,
-              capabilities: { reasoning: levels.length > 0, toolcall: true, attachment: uploads.length > 0, input: { text: true, image: uploads.includes('image'), file: uploads.includes('document') || uploads.includes('code') }, output: { text: true } },
+              capabilities: { reasoning: reasons, toolcall: true, attachment: uploads.length > 0, input: { text: true, image: uploads.includes('image'), file: uploads.includes('document') || uploads.includes('code') }, output: { text: true } },
               modalities: { input, output: ['text'] },
               tag: `IMYAI #${m.id}`,
             };
