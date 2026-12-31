@@ -77,11 +77,11 @@ function errorInfo(err) {
   if (err instanceof ImyaiError) {
     const status = ['UNKNOWN_MODEL', 'INVALID_JSON', 'BAD_REQUEST'].includes(err.code) ? 400
       : err.code === 'BODY_TOO_LARGE' ? 413
-      : err.status === 429 ? 429
+      : err.status === 429 || err.status === 428 || err.errorCode === 'CAPTCHA_REQUIRED' ? 429
       : err.status === 401 ? 502 // bad upstream credential is an upstream failure for this proxy's clients
       : err.status === 400 ? 400
       : 502;
-    return { status, type: status === 400 ? 'invalid_request_error' : 'upstream_error', code: err.errorCode || err.code || String(err.status || 'upstream_error'), message: err.message };
+    return { status, type: status === 400 ? 'invalid_request_error' : status === 429 ? 'rate_limit_error' : 'upstream_error', code: err.errorCode || err.code || String(err.status || 'upstream_error'), message: err.message };
   }
   return { status: 500, type: 'server_error', code: 'INTERNAL', message: err?.message || String(err) };
 }
@@ -251,6 +251,9 @@ function normalizeUsage(u, detailUsage) {
 }
 function mapFinish(reason) {
   return ['stop', 'length', 'tool_calls', 'content_filter', 'function_call'].includes(reason) ? reason : 'stop';
+}
+function cleanDisplayName(name) {
+  return String(name || '').replace(/[⭐🧠🔥✨📁▶️😎😊🔮🔬]/gu, '').replace(/\s+/g, ' ').trim();
 }
 function recordUsage({ cmplId, requestedModel, completed, usage, stream, started, finishReason, compacted = false, toolCallCount = 0 }) {
   const d = completed?.detail || {};
@@ -465,7 +468,10 @@ async function handleChat(req, res) {
     const upstream = await client.chatProcessRaw(payload, { signal: ac.signal });
     const cmplId = `chatcmpl-${crypto.randomUUID().replace(/-/g, '')}`;
     const created = Math.floor(Date.now() / 1000);
-    const responseModel = String(requestedModel);
+    // Unified public model name: clean IMYAI display name (e.g. DeepSeek-V4.1-Flash-1214),
+    // never internal aliases such as "265"/"m265" or upstream slugs.
+    const displayModel = cleanDisplayName(modelDetail?.modelName);
+    const responseModel = displayModel || String(modelDetail?.model || requestedModel);
     const priorState = cont?.state || compactionOldState || null;
     const extraHeaders = compacted ? { 'X-Imyai-Compacted': '1' } : {};
 
@@ -629,7 +635,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); res.end(); return; }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/health' || url.pathname === '/v1/health')) {
-      sendJson(res, 200, { ok: true, service: 'imyaigc-openai-proxy', default_model: DEFAULT_MODEL, context_mode: CONTEXT_NATIVE ? 'native' : 'stateless', include_reasoning: INCLUDE_REASONING, auto_compact_tokens: AUTO_COMPACT_TOKENS, proxy_configured: !!PROXY_URL, features: ['chat', 'stream', 'reasoning_effort', 'models', 'images', 'files', 'native_context', 'tool_calls_emulated', 'auto_compaction', 'usage', 'balance'] });
+      sendJson(res, 200, { ok: true, service: 'imyaigc-openai-proxy', default_model: DEFAULT_MODEL, context_mode: CONTEXT_NATIVE ? 'native' : 'stateless', include_reasoning: INCLUDE_REASONING, auto_compact_tokens: AUTO_COMPACT_TOKENS, proxy_configured: !!PROXY_URL, auto_captcha: !!client.autoCaptcha, features: ['chat', 'stream', 'reasoning_effort', 'models', 'images', 'files', 'native_context', 'tool_calls_emulated', 'auto_compaction', 'usage', 'balance', 'captcha_solver', 'signin'] });
       return;
     }
     const openPath = url.pathname === '/v1/models' || url.pathname === '/models' || url.pathname === '/v1/balance' || url.pathname === '/v1/usage';
@@ -638,6 +644,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (url.pathname === '/v1/models' || url.pathname === '/models')) { await handleModels(req, res); return; }
     if (req.method === 'GET' && url.pathname === '/v1/balance') { sendJson(res, 200, await client.getBalance()); return; }
     if (req.method === 'GET' && url.pathname === '/v1/usage') { sendJson(res, 200, ledger.summary(url.searchParams.get('limit') || 50)); return; }
+    if (req.method === 'POST' && url.pathname === '/v1/signin') {
+      const r = await client.signIn();
+      sendJson(res, 200, { ok: true, already_signed_in: !!r?.alreadySignedIn, result: r });
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/v1/chat/completions') { await handleChat(req, res); return; }
     oaiError(res, 404, `unknown route ${req.method} ${url.pathname}`, 'not_found_error', 'not_found');
     void openPath;

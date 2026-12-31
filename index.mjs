@@ -24,6 +24,8 @@ function freePort() {
 }
 
 const cleanName = (s) => String(s || '').replace(/[⭐🧠🔥✨📁▶️😎😊🔮🔬]/gu, '').replace(/\s+/g, ' ').trim();
+// Curated order so Magpie's first-24 default list shows flagship/cheap models first.
+const PINNED_FIRST = [265, 228, 3, 310, 299, 300, 283, 249, 271, 276, 247, 248, 225, 210, 293, 241, 318, 306, 307, 284, 289, 259, 242, 258];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -48,13 +50,45 @@ function writeModelCache(opts, models) { try { fs.mkdirSync(path.dirname(modelCa
 function balanceCacheFile(opts) { return path.join(opts.dataDir || path.join(PLUGIN_DIR, 'data'), 'balance.cache.json'); }
 function readBalanceCache(opts) { try { const j = JSON.parse(fs.readFileSync(balanceCacheFile(opts), 'utf8')); return j && Array.isArray(j.windows) ? j : null; } catch { return null; } }
 function writeBalanceCache(opts, data) { try { fs.mkdirSync(path.dirname(balanceCacheFile(opts)), { recursive: true }); fs.writeFileSync(balanceCacheFile(opts), JSON.stringify({ savedAt: new Date().toISOString(), ...data })); } catch { /* cache is best effort */ } }
+function debugLog(opts, msg) { if (!/^(1|true|yes)$/i.test(process.env.IMYAIGC_DEBUG || '')) return; try { const f = path.join(opts.dataDir || path.join(PLUGIN_DIR, 'data'), 'debug.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${new Date().toISOString()} ${msg}\n`); } catch { /* ignore */ } }
+
+function jwtClaims(token) {
+  try {
+    const part = String(token).split('.')[1];
+    if (!part) return {};
+    return JSON.parse(Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+  } catch { return {}; }
+}
+
+/** Magpie names an API-key account "API key …tail" unless the sign-in carries an accountId.
+ * Derive a friendly account name from the JWT (username, else email local part) and persist it. */
+async function enrichAccountIdentity(input, auth, opts) {
+  if (auth?.type !== 'api' || !auth.key) return;
+  const claims = jwtClaims(auth.key);
+  const username = String(claims.username || '').trim();
+  const email = String(claims.email || '').trim();
+  const accountId = username || (email ? email.split('@')[0] : '');
+  if (!accountId) return;
+  const current = auth.metadata || {};
+  if (auth.accountId === accountId && current.username === username && current.email === email) return;
+  try {
+    const set = input?.client?.auth?.set;
+    if (typeof set !== 'function') return;
+    await set.call(input.client.auth, {
+      path: { id: PROVIDER },
+      body: { ...auth, type: 'api', accountId, metadata: { ...current, username: username || accountId, email: email || undefined } },
+    });
+    debugLog(opts, `account identity saved as ${accountId}`);
+  } catch (e) { debugLog(opts, `account identity update failed: ${e?.message || e}`); }
+}
 
 async function startBackend(auth, opts = {}) {
   const token = String(auth?.key || '').replace(/^Bearer\s+/i, '').trim();
   if (!token) throw new Error('IMYAI JWT is empty');
   const autoDelete = opts.autoDeleteConversation !== false;
   const includeReasoning = opts.includeReasoning !== false;
-  const key = crypto.createHash('sha256').update(JSON.stringify([token, autoDelete, includeReasoning, opts.socksProxyUrl || ''])).digest('hex').slice(0, 16);
+  const autoCaptcha = opts.autoCaptcha !== false;
+  const key = crypto.createHash('sha256').update(JSON.stringify([token, autoDelete, includeReasoning, autoCaptcha, opts.socksProxyUrl || ''])).digest('hex').slice(0, 16);
   if (backends.has(key)) return backends.get(key);
   const port = await freePort();
   const localKey = crypto.randomBytes(24).toString('hex');
@@ -66,6 +100,7 @@ async function startBackend(auth, opts = {}) {
     // unchecked: keep native multi-turn context in hidden temp groups, cleaned by TTL/shutdown.
     IMYAI_CONTEXT_MODE: autoDelete ? 'stateless' : 'native',
     IMYAI_INCLUDE_REASONING: includeReasoning ? '1' : '0',
+    IMYAI_AUTO_CAPTCHA: autoCaptcha ? '1' : '0',
     IMYAI_USAGE_LOG: path.join(dataDir, 'usage.jsonl'),
     IMYAI_CONVERSATION_STORE: path.join(dataDir, 'conversations.json'),
   };
@@ -110,6 +145,7 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
   const currentOpts = () => ({
     autoDeleteConversation: readOption('autoDeleteConversation', true) !== false,
     includeReasoning: readOption('includeReasoning', true) !== false,
+    autoCaptcha: readOption('autoSolveCaptcha', true) !== false,
     showDisabledModels: readOption('showDisabledModels', false) === true,
     dataDir: options?.dataDir || (input?.directory ? path.join(input.directory, 'imyaigc-data') : undefined),
     socksProxyUrl: options?.socksProxyUrl || process.env.IMYAI_SOCKS_PROXY || '',
@@ -157,6 +193,15 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
           description: 'Also list IMYAI models whose upstream status is not enabled. They may fail or be under maintenance.',
           descriptions: { zh: '同时列出上游标记为停用/维护中的模型；这些模型调用可能失败。' },
         },
+        {
+          key: 'autoSolveCaptcha',
+          label: 'Auto-solve slider captcha',
+          labels: { zh: '自动过滑块验证' },
+          description: 'When IMYAI requires its blockPuzzle slider (daily generation limit or check-in), solve it locally and retry automatically. Off = report HTTP 429 CAPTCHA_REQUIRED.',
+          descriptions: { zh: '聊天或签到时遇到 IMYAI 滑块验证，自动识别缺口并换取验证令牌后重试。关闭则直接返回 429 CAPTCHA_REQUIRED。' },
+          default: true,
+          placement: 'top',
+        },
       ],
       methods: [
         { type: 'api', label: 'IMYAI web JWT', placeholder: 'eyJhbGciOiJIUzI1NiIs…（localStorage SECRET_TOKEN.data）' },
@@ -165,6 +210,7 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
         const auth = await getAuth();
         if (auth?.type !== 'api' || !auth.key) return {};
         const opts = currentOpts();
+        await enrichAccountIdentity(input, auth, opts);
         const first = await startBackend(auth, opts);
         return {
           baseURL: `${first.base}/v1`,
@@ -192,10 +238,6 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
           const buckets = [
             ['普通积分', b.sums.basic],
             ['高级积分', b.sums.advanced],
-            ['绘画积分', b.sums.drawing],
-            ['Agent 积分', b.sums.agent],
-            ['超级积分', b.sums.super],
-            ['扩展积分', b.sums.extension_package],
           ];
           // Magpie prepaid-wallet windows: numeric balance + unit, no invented used/limit percentage.
           const windows = buckets
@@ -211,10 +253,11 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
         } catch (e) {
           const cached = readBalanceCache(opts);
           if (cached) {
+            const kept = cached.windows.filter((w) => ['普通积分', '高级积分'].includes(w.name));
             return {
               ...cached,
               plan: `${cached.plan || 'IMYAI'}（缓存于 ${cached.savedAt || '上次成功读取'}）`,
-              windows: cached.windows,
+              windows: kept,
             };
           }
           const status = Number(e?.status || e?.code || 0);
@@ -227,6 +270,28 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
           };
         }
       },
+      // Magpie's daily check-in runner calls this once per signed-in account per Beijing day.
+      async checkin(getAuth) {
+        const auth = await getAuth();
+        if (auth?.type !== 'api' || !auth.key) return { outcome: 'inactive', message: '请先登录 IMYAI' };
+        const opts = currentOpts();
+        const c = new ImyaiClient({ token: auth.key, proxyUrl: opts.socksProxyUrl, timeoutMs: 7000, autoCaptcha: opts.autoCaptcha });
+        try {
+          // signIn solves the blockPuzzle slider itself (fresh token per attempt) before /signin/sign.
+          const r = await c.signIn({ autoCaptcha: opts.autoCaptcha });
+          if (r?.alreadySignedIn) return { outcome: 'done', message: r.message || '今日已签到' };
+          if (r?.code === 200 || r?.success) {
+            let streak;
+            try { streak = Number((await c.getInfo())?.userInfo?.consecutiveDays) || undefined; } catch { /* optional */ }
+            return { outcome: 'claimed', ...(streak !== undefined ? { streak } : {}), message: 'IMYAI 签到成功' };
+          }
+          return { outcome: 'failed', message: String(r?.message || 'IMYAI 签到未成功').slice(0, 300) };
+        } catch (e) {
+          const msg = String(e?.message || e);
+          if (e?.status === 428 || e?.errorCode === 'CAPTCHA_REQUIRED' || /滑块|验证码|captcha/i.test(msg)) return { outcome: 'captcha', message: msg.slice(0, 300) };
+          return { outcome: 'failed', message: msg.slice(0, 300) };
+        }
+      },
     },
 
     provider: {
@@ -235,9 +300,16 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
         if (auth?.type !== 'api' || !auth.key) return provider.models;
         const opts = currentOpts();
         const build = (list) => {
+          const order = new Map(PINNED_FIRST.map((id, i) => [id, i]));
+          const sorted = [...list].sort((a, b) => {
+            const ai = order.get(Number(a.id)), bi = order.get(Number(b.id));
+            if (ai !== undefined || bi !== undefined) return (ai ?? 1e6) - (bi ?? 1e6);
+            return (Number(a.order) || 1e6) - (Number(b.order) || 1e6) || Number(a.id) - Number(b.id);
+          });
           const out = {};
-          for (const m of list) {
+          for (const m of sorted) {
             if (m.status !== undefined && Number(m.status) !== 1 && !opts.showDisabledModels) continue;
+            if (!opts.showDisabledModels && /维护中|已下线|停用/.test(String(m.modelName || ''))) continue;
             const levels = ImyaiClient.reasoningLevelsOf(m);
             const uploads = Array.isArray(m.uploadCategories) ? m.uploadCategories : [];
             // Some models (notably DeepSeek-V4.1-Flash, id 265) always reason and stream
@@ -250,9 +322,16 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
             const input = ['text'];
             if (uploads.includes('image')) input.push('image');
             if (uploads.includes('document') || uploads.includes('code')) input.push('file');
+            const modelName = Number(m.id) === 265 ? 'DeepSeek-V4.1-Flash-1214' : (cleanName(m.modelName) || String(m.model || m.id));
+            // Public Magpie model id = standard display name (spaces become hyphens), e.g.
+            // "DeepSeek-V4.1-Flash-1214" -> route "imyaigc/DeepSeek-V4.1-Flash-1214".
+            const baseKey = modelName.replace(/[\/\\?#%&]+/g, '-').replace(/\s+/g, '-').replace(/^-+|-+$/g, '');
+            let modelKey = baseKey;
+            // Future-proof: upstream may add two entries with the same display name.
+            if (Object.prototype.hasOwnProperty.call(out, modelKey)) modelKey = `${baseKey}-${m.id}`;
             const model = {
               id: String(m.id),
-              name: cleanName(m.modelName) || String(m.model || m.id),
+              name: modelName,
               limit: { context: Number(m.maxTokens) || 128000, output: Number(m.maxResponseTokens) || 8192 },
               reasoning: reasons,
               tool_call: true,
@@ -262,7 +341,8 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
               tag: `IMYAI #${m.id}`,
             };
             if (levels.length) model.variants = Object.fromEntries(levels.map((l) => [String(l.id).toLowerCase(), {}]));
-            out[String(m.id)] = model;
+            // Non-integer keys preserve curated insertion order (integer-like keys sort ascending).
+            out[modelKey] = model;
           }
           return out;
         };
@@ -270,11 +350,14 @@ const ImyaiAuthPlugin = async (input = {}, options = {}) => {
         try {
           const c = new ImyaiClient({ token: auth.key, proxyUrl: opts.socksProxyUrl, timeoutMs: 6500 });
           const list = await withRetry(() => c.listModels({ refresh: true }), { attempts: 2, baseMs: 300 });
+          debugLog(opts, `models fetched=${list.length} enabled=${list.filter((m) => Number(m.status) === 1).length} showDisabled=${opts.showDisabledModels}`);
           if (list.length) writeModelCache(opts, list);
           const out = build(list);
+          debugLog(opts, `models built=${Object.keys(out).length} first=${Object.keys(out).slice(0, 6).join(',')}`);
           if (Object.keys(out).length) return out;
           return markFallback({ ...provider.models }, 'IMYAI returned an empty model catalog');
         } catch (e) {
+          debugLog(opts, `models ERROR ${e?.stack || e}`);
           console.error('[imyaigc] model list failed after retries:', e.message);
           const why = `IMYAI /models/list unavailable after 2 time-bounded attempts: ${e.message}`;
           const cached = build(readModelCache(opts));

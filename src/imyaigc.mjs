@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import { sealBase } from './hpke.mjs';
 import { makeFetch } from './transport.mjs';
+import { solveBlockPuzzle } from './captcha.mjs';
 
 export class ImyaiError extends Error {
   constructor(message, { status = 0, code = null, errorCode = null, body = null } = {}) {
@@ -34,6 +35,7 @@ export class ImyaiClient {
     this.defaultModel = String(options.model ?? process.env.IMYAI_MODEL ?? '265');
     this.timeoutMs = Number(options.timeoutMs ?? process.env.IMYAI_TIMEOUT_MS ?? 300000);
     this.debug = options.debug ?? /^(1|true|yes)$/i.test(process.env.IMYAI_DEBUG || '');
+    this.autoCaptcha = options.autoCaptcha ?? !/^(0|false|no)$/i.test(process.env.IMYAI_AUTO_CAPTCHA || '1');
     // Optional outbound proxy. In Magpie/Bun this supports authenticated SOCKS5 URLs.
     this.proxyUrl = options.proxyUrl ?? process.env.IMYAI_SOCKS_PROXY ?? '';
     if (options.fetch) this.fetchImpl = options.fetch;
@@ -125,9 +127,15 @@ export class ImyaiClient {
 
   async resolveModel(model) {
     const wanted = String(model ?? this.defaultModel ?? '').trim();
+    // Accept raw numeric ids ("265"), Magpie's order-preserving key ("m265"), or upstream slug/display name.
     if (/^\d+$/.test(wanted)) return Number(wanted);
+    if (/^m\d+$/.test(wanted)) return Number(wanted.slice(1));
     let models;
     try { models = await this.listModels(); } catch { models = []; }
+    const displayKey = (s) => String(s || '').replace(/[⭐🧠🔥✨📁▶️😎😊🔮🔬]/gu, '').replace(/\s+/g, ' ').trim().replace(/[\/\\?#%&]+/g, '-').replace(/\s+/g, '-').toLowerCase();
+    const byDisplay = models.find((m) => displayKey(m.modelName) === displayKey(wanted))
+      || models.find((m) => `${displayKey(m.modelName)}-${m.id}` === displayKey(wanted));
+    if (byDisplay) return Number(byDisplay.id);
     const lowered = wanted.toLowerCase().replace(/[⭐🧠🔥✨📁]+/gu, '').trim();
     const hit = models.find((m) => m.model === wanted || m.modelName === wanted)
       || models.find((m) => m.model === lowered || String(m.modelName || '').replace(/[^a-zA-Z0-9.-]+/g, '').toLowerCase() === lowered.replace(/[^a-z0-9.-]+/g, '').toLowerCase())
@@ -261,12 +269,24 @@ export class ImyaiClient {
     for (let attempt = 0; attempt < 3; attempt++) {
       const key = await this.getEncryptionKey({ force: attempt > 0 });
       const envelope = await this.encryptEnvelope(payload, { method: 'POST', path, key });
-      const res = await this._fetch(path, {
-        method: 'POST',
-        headers: this._authHeaders({ 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream, */*' }),
-        body: JSON.stringify(envelope),
-        signal,
-      });
+      let res;
+      try {
+        res = await this._fetch(path, {
+          method: 'POST',
+          headers: this._authHeaders({ 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream, */*' }),
+          body: JSON.stringify(envelope),
+          signal,
+        });
+      } catch (err) {
+        // Transient DNS/TLS/socket failures: fresh ephemeral HPKE envelope + bounded backoff.
+        if (err?.code === 'NETWORK' && attempt < 2) {
+          lastErr = err;
+          this._log(`network retry ${attempt + 1}/2:`, err.message);
+          await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && (contentType.includes('event-stream') || contentType.includes('json'))) return res;
       const text = await res.text();
@@ -277,8 +297,15 @@ export class ImyaiClient {
       // (which also resyncs serverTime) and retry with a fresh ephemeral key + nonce.
       const recoverable = res.status === 428
         ? false
-        : /REQUEST_EXPIRED|ENCRYPT|DECRYPT|HPKE|NONCE|REPLAY|KEY/i.test(errorCode) || /REQUEST_EXPIRED/i.test(text.slice(0, 400));
-      if (recoverable && attempt < 2) { lastErr = err; this._log('retrying encrypted POST after', errorCode || res.status); continue; }
+        : [500, 502, 503, 504, 520, 521, 522, 523, 524].includes(res.status)
+          || /REQUEST_EXPIRED|ENCRYPT|DECRYPT|HPKE|NONCE|REPLAY|KEY/i.test(errorCode)
+          || /REQUEST_EXPIRED/i.test(text.slice(0, 400));
+      if (recoverable && attempt < 2) {
+        lastErr = err;
+        this._log('retrying encrypted POST after', errorCode || res.status);
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+        continue;
+      }
       // Some error bodies are JSON with errorCode inside data or plain message. Keep raw for callers.
       throw err;
     }
@@ -292,7 +319,56 @@ export class ImyaiClient {
    * {prompt, appId:0, options:{groupId, modelTypeId, parentMessageId?}, ...flags}
    */
   async chatProcessRaw(payload, { signal } = {}) {
-    return this.postEncrypted('/chatgpt/chat-process', payload, { signal });
+    let body = payload;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await this.postEncrypted('/chatgpt/chat-process', body, { signal });
+      } catch (err) {
+        const captchaRequired = err?.status === 428 || err?.errorCode === 'CAPTCHA_REQUIRED' || err?.code === 428;
+        if (!captchaRequired || !this.autoCaptcha || attempt >= 1) throw err;
+        console.error('[captcha] CAPTCHA_REQUIRED from chat-process — solving blockPuzzle automatically…');
+        const solved = await this.solveCaptcha();
+        body = { ...payload, captchaVerification: solved.verificationToken };
+      }
+    }
+  }
+
+  /** Solve an IMYAI blockPuzzle slider and return {verificationToken,x,token}. */
+  async solveCaptcha({ attempts = 4 } = {}) {
+    return solveBlockPuzzle(this, { attempts, log: (m) => console.error(`[captcha] ${m}`) });
+  }
+
+  /**
+   * Daily check-in. The web dialog solves the same blockPuzzle slider before POST /signin/sign,
+   * which carries {verificationToken}. Auto-solves (and re-solves once if the token is rejected).
+   */
+  async signIn({ verificationToken, autoCaptcha = this.autoCaptcha } = {}) {
+    let vt = verificationToken || '';
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (!vt) {
+          if (!autoCaptcha) throw new ImyaiError('sign-in requires captchaVerification (autoCaptcha disabled)', { code: 'CAPTCHA_REQUIRED' });
+          const solved = await this.solveCaptcha();
+          vt = solved.verificationToken;
+        }
+        return await this._jsonEncrypted('/signin/sign', vt ? { verificationToken: vt } : {});
+      } catch (err) {
+        lastErr = err;
+        if (/已签到|已经签到|明日再来|改天再来/.test(String(err?.message || ''))) {
+          return { code: err.status || 400, success: false, alreadySignedIn: true, message: err.message };
+        }
+        const captchaIssue = err?.status === 428 || err?.errorCode === 'CAPTCHA_REQUIRED' || err?.code === 428 || err?.status === 400 || /验证|captcha|过期|失效/i.test(String(err?.message || ''));
+        vt = '';
+        if (!autoCaptcha || !captchaIssue || attempt >= 2) throw err;
+        console.error(`[captcha] sign-in token rejected (${err.message}); retrying with a fresh slider…`);
+      }
+    }
+    throw lastErr;
+  }
+
+  async signInLog() {
+    return this._json('/signin/signin-log', { headers: this._authHeaders() });
   }
 
   async createGroup({ appId = 0, isTemp } = {}) {

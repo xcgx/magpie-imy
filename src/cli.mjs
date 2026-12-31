@@ -16,7 +16,7 @@ const flag = (name) => args.includes(`--${name}`);
 const client = new ImyaiClient({ token: process.env.IMYAI_TOKEN, model: process.env.IMYAI_MODEL || '265', debug: flag('debug') });
 
 if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
-  console.log('Usage:\n  node src/cli.mjs models\n  node src/cli.mjs chat "prompt" [--model 265] [--group-id ID] [--keep-group] [--raw]');
+  console.log('Usage:\n  node src/cli.mjs models\n  node src/cli.mjs signin\n  node src/cli.mjs chat "prompt" [--model 265] [--group-id ID] [--keep-group] [--raw]');
   process.exit(0);
 } else if (cmd === 'models') {
   const models = await client.listModels({ refresh: true });
@@ -25,6 +25,11 @@ if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     if (q && !`${m.id} ${m.modelName} ${m.model}`.toLowerCase().includes(q.toLowerCase())) continue;
     console.log(`${String(m.id).padStart(4)}  ${String(m.modelName).replace(/[⭐🧠🔥✨📁]+/gu, '').trim().padEnd(34)} ${String(m.model || '').padEnd(34)} cost=${m.deduct} type=${m.deductType}`);
   }
+} else if (cmd === 'signin') {
+  try {
+    const r = await client.signIn({ autoCaptcha: !flag('no-captcha') });
+    console.log(JSON.stringify(r));
+  } catch (e) { console.error('signin failed:', e.message); process.exitCode = 1; }
 } else if (cmd === 'chat') {
   const prompt = args[1];
   if (!prompt || prompt.startsWith('--')) { console.error('missing prompt'); process.exit(2); }

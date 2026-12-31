@@ -26,7 +26,7 @@ try {
   assert.ok(cfg.provider[PROVIDER].models['265']);
 
   const decl = Object.fromEntries(hooks.auth.options.map((o) => [o.key, o]));
-  assert.deepEqual(Object.keys(decl), ['autoDeleteConversation', 'includeReasoning', 'showDisabledModels']);
+  assert.deepEqual(Object.keys(decl), ['autoDeleteConversation', 'includeReasoning', 'showDisabledModels', 'autoSolveCaptcha']);
   assert.equal(decl.autoDeleteConversation.default, true);
   assert.equal(decl.autoDeleteConversation.labels.zh, '自动删除对话');
   assert.equal(decl.autoDeleteConversation.placement, 'top');
@@ -35,6 +35,9 @@ try {
   assert.equal(decl.includeReasoning.placement, 'top');
   assert.equal(decl.showDisabledModels.default, undefined); // Magpie only accepts default:true; omitted means off
   assert.equal(decl.showDisabledModels.labels.zh, '显示维护中模型');
+  assert.equal(decl.autoSolveCaptcha.default, true);
+  assert.equal(decl.autoSolveCaptcha.labels.zh, '自动过滑块验证');
+  assert.equal(typeof hooks.auth.checkin, 'function');
 
   // Unauthenticated calls do not spawn anything.
   const fallback = await hooks.provider.models({ models: { '265': { name: 'fallback' } } }, { auth: { type: 'api', key: '' } });
